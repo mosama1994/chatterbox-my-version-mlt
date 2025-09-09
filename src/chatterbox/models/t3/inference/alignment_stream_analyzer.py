@@ -163,16 +163,84 @@ class AlignmentStreamAnalyzer:
             logger.warning(f"🚨 Detected 2x repetition of token {repeated_token}")
             
         # Suppress EoS to prevent early termination
-        if cur_text_posn < S - 3 and S > 5:  # Only suppress if text is longer than 5 tokens
-            logits[..., self.eos_idx] = -2**15
+        # if cur_text_posn < S - 3 and S > 5:  # Only suppress if text is longer than 5 tokens
+        #     logits[..., self.eos_idx] = -2**15
 
         # If a bad ending is detected, force emit EOS by modifying logits
         # NOTE: this means logits may be inconsistent with latents!
-        if long_tail or alignment_repetition or token_repetition:
-            logger.warning(f"forcing EOS token, {long_tail=}, {alignment_repetition=}, {token_repetition=}")
-            # (±2**15 is safe for all dtypes >= 16bit)
-            logits = -(2**15) * torch.ones_like(logits)
-            logits[..., self.eos_idx] = 2**15
+        # if long_tail or alignment_repetition or token_repetition:
+        #     logger.warning(f"forcing EOS token, {long_tail=}, {alignment_repetition=}, {token_repetition=}")
+        #     # (±2**15 is safe for all dtypes >= 16bit)
+        #     logits = -(2**15) * torch.ones_like(logits)
+        #     logits[..., self.eos_idx] = 2**15
+        
+        # self.curr_frame_pos += 1
+        # return logits
+            
+        # is_failing = long_tail or alignment_repetition or token_repetition
+        # if is_failing:
+        #     logger.warning(f"Failure detected, signaling stop: {long_tail=}, {alignment_repetition=}, {token_repetition=}")
+            
+        # Check if a failure is detected
+        is_failing = long_tail or alignment_repetition or token_repetition
+
+        if is_failing:
+            # This is the original warning:
+            logger.warning(f"Failure detected, signaling stop: {long_tail=}, {alignment_repetition=}, {token_repetition=}")
+
+            # --- START: ADD THIS NEW DEBUG LOGGING ---
+            try:
+                # Get the raw logit score for the EOS token (before any bias)
+                eos_logit = logits[0, self.eos_idx].item()
+                
+                # Find out what the model *wanted* to pick instead (the garbage token)
+                top_logit_score, top_logit_index = torch.max(logits[0], dim=-1)
+                top_logit_index = top_logit_index.item()
+                
+                logger.warning("--- ALIGNER FAILURE DEBUG ---")
+                logger.warning(f"  Logit score for NATURAL EOS: {eos_logit:.4f}")
+                logger.warning(f"  Top 'Garbage' Token it wanted to pick: {top_logit_index} (Logit Score: {top_logit_score:.4f})")
+                logger.warning(f"  REQUIRED BIAS TO STOP: Your 'bonus' must be > {(top_logit_score - eos_logit):.4f}")
+                logger.warning("---------------------------------")
+            except Exception as e:
+                logger.error(f"Error during logit debug: {e}")
+            # --- END: DEBUG LOGGING ---
+
+        # (This is the rest of our new logic from Change 1)
+        # if cur_text_posn < S - 3 and S > 5:
+        #     logits[..., self.eos_idx] = -2**15  # Suppress
+        # else:
+        #     logits[..., self.eos_idx] += 5.0 # This is the "bonus" we are tuning
+        
+        # Use the 'self.complete' flag (calculated just above this) to manage the EOS token.
+        if self.complete:
+            # The text IS finished. Strongly encourage the model to stop by adding 
+            # a positive "bonus" to the EOS logit, making it the most likely pick.
+            # logits[..., self.eos_idx] += 5.0  # This is the "bonus" you are tuning
+            
+            # 2. COMPLETE: The text is finished. Start the escalating "nudge."
+            
+            # Calculate how many frames have passed since the text finished.
+            # This will be 0 on the first frame, then 1, then 2, etc.
+            frames_since_complete = T - self.completed_at  
+            
+            # Set a base bonus and add the frame count. The "bonus" will get 
+            # stronger every single frame the model fails to stop on its own.
+            base_bonus = 5.0  # Start with a solid nudge
+            escalating_bonus = float(frames_since_complete) # Add 1.0 for every frame it "lingers"
+            
+            total_bonus = base_bonus * escalating_bonus
+            
+            # Apply the new, dynamic bonus to the EOS logit
+            logits[..., self.eos_idx] += total_bonus
+            
+            # (Optional: Add this log so you can watch it work)
+            print(f"Applying escalating EOS bias: +{total_bonus:.2f}")
+            
+        else:
+            # The text is NOT finished. Forcefully suppress stopping.
+            if S > 5: # Keep the safety check on text length
+                logits[..., self.eos_idx] = -2**15
 
         self.curr_frame_pos += 1
-        return logits
+        return logits, is_failing, self.complete
