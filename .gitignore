@@ -49,4 +49,4 @@ checkpoints/
 
 .env
 
-.ipynb_checkpoints
+.ipynb_checkpoints/
